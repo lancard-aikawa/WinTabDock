@@ -129,6 +129,20 @@ uv run demo/shoot_claude.py     # README の Claude の欄の画面。ホーム�
   選んでいないタブの窓が見えたまま・選んだ窓が元の位置のままで、ドックを触るまで揃わなかった (ユーザーの報告、2026-11-24)。
   VS Code が取り込まれた後で自分で窓を出し直すためと見ているが、本物で取り込んだ直後の位置は記録していない (直したときは remote.log に書く)。
   最小の大きさのあるツールで置き直し続けないよう、同じずれは 1 回だけ直す
+- **通知領域に隠れるツール** (2026-12-11、NodeBoard の「残す」で見つけた):
+  - 選んでいるタブの窓が、ドックが隠していないのに 1.5 秒続けて隠れていたら (`SELF_HIDE_S`)、窓を隠したまま元の作りに戻して
+    タブを外す (`let_go`・`restore_window(show=False)`)。`ignored` には入れないので、ツールがまた窓を出すと自動取り込みで戻る。
+    控えた作りは見えていたときのもので `WS_VISIBLE` を含む。そのまま戻すと「見えている」ことになるので外す。
+    ドックが隠す場面 (選んでいないタブ・最小化・一覧の台) は、選んでいるタブでないか、`keep_tabs_in_place` が見ない間なので数えない
+  - 選んでいないタブの窓が出た (WinEvent の SHOW) ら、そのタブを選ぶ (`on_window_shown`)。ドックが出すのは選ぶタブだけなので、
+    ここに来るのはツール自身が出したもの。前は `keep_tabs_in_place` が「見えている」として隠し直し、トレイの「表示」が効かなかった。
+    取り込んで 3 秒以内 (`SHOW_REQUEST_AFTER_S`) と VS Code の窓は外す (VS Code は取り込んだ後で自分で窓を出し直す。上の 11/24 の件)
+  - 選んでいないタブを閉じるときは、先に選ぶ (`close_tab`)。閉じる前に問いを出すツールの問いが、隠れた窓の中で見えなかった
+  - 試験は `check_tray.py`: × で隠れて動き続け、隣に `show-<pid>` が置かれると窓を出す WinForms のアプリを一時フォルダで作る
+    (`Add-Type -OutputAssembly`)。python.exe の窓を登録すると、人の python の窓まで取り込むので使わない。
+    Windows PowerShell 5.1 の `Add-Type` は失敗しても終了コード 0 で返った。`$ErrorActionPreference = "Stop"` を付ける
+  - Tauri (tao) のアプリは、自分の `hide()` で窓の作りを自分の覚えから作り直す (取り込んだ窓に題名の枠が戻る)。
+    NodeBoard はドックの中では Win32 で隠す・出す。ほかの Tauri のアプリでも同じことが起きうる
 - `uv run check_claude_panel.py`: 題名を VS Code に似せた Tk の窓を立て、偽の `~/.claude` にそれだけを載せて、自動取り込み・外した窓・
   設定の切り替え・「ツールも閉じる」で残ることを見る (人の VS Code には触らない)。本物の VS Code を `--user-data-dir` を分けて
   起動する形は、人の VS Code が裏で更新を入れている間 (CodeSetup が動いている間) は窓が出ずに終わった。
@@ -161,6 +175,7 @@ uv run check_claude_redraw.py                    # Claude の欄: 変わった�
 uv run check_claude_parse.py                     # Claude の欄: 記録の読み方 (要らない行を JSON を読まずに外す近道。12 項目)
 uv run check_taskbar.py PortWho RepoTether       # ドックを閉じたあと、ツールがタスクバーに戻るか (UI Automation で見る)
 uv run check_close.py PortWho RepoTether         # × を押したとき: 一緒に閉じる / 残す / たずねる / × を無視するアプリ
+uv run check_tray.py                             # 通知領域に隠れるツール: 自分で隠れたらタブを外し、出たら戻す (架空のアプリで。11 項目)
 ```
 
 - 試験で起動する補助のアプリは、出力を引き継がせない (`stdout=DEVNULL`)。引き継ぐと、補助のアプリが試験の出力の

@@ -137,7 +137,7 @@ def guard(tools: list[dict]) -> str | None:
     return None
 
 
-MODES = ("crash", "session-save", "session-restore", "startup-check", "adopt-quit", "close-check")
+MODES = ("crash", "session-save", "session-restore", "startup-check", "adopt-quit", "close-check", "tray-check")
 # × を無視するアプリの役 (閉じるメッセージを送っても閉じない。保存の確認を出しているツールの代わり)
 STUBBORN_APP = ("import tkinter as t; r=t.Tk(); r.title('stubborn app'); r.geometry('500x300+100+100'); "
                 "r.protocol('WM_DELETE_WINDOW', lambda: None); "
@@ -157,7 +157,7 @@ def run(dock: td.Dock, args: list[str]) -> None:
     dock.process_counts_before = {t["name"]: count_processes(t["exe"]) for t in tools}
     steps = {"crash": crash_steps, "session-save": session_save_steps, "session-restore": session_restore_steps,
              "startup-check": startup_check_steps, "adopt-quit": adopt_quit_steps,
-             "close-check": close_check_steps}.get(mode, steps_all)(dock, tools)
+             "close-check": close_check_steps, "tray-check": tray_check_steps}.get(mode, steps_all)(dock, tools)
 
     def tick():
         try:
@@ -270,6 +270,80 @@ def close_check_steps(dock: td.Dock, tools: list[dict]):
               f"dock={bool(td.user32.IsWindow(dock.hwnd))}", flush=True)
         dock.prefs["on_close"] = "close"  # 片付け: ツールも閉じる
         dock.request_close()
+
+
+def tray_check_steps(dock: td.Dock, tools: list[dict]):
+    """通知領域に隠れるツール (NodeBoard の「残す」など)。check_tray.py が作った架空のアプリ (WINTABDOCK_TRAY_EXE) を
+    2 つ動かす。そのアプリは × で窓を隠し、隣に show-<pid> が置かれると出し直し、quit が置かれると終わる。
+    - 選んでいないタブを閉じる → 先にそのタブを選ぶ (問いが見えるように)。隠れたらタブを外し、窓は元の作りで隠れたまま
+    - また窓を出す → 自動取り込みでタブに戻る
+    - タブの切り替え・ドックの最小化でドックが隠したものは外さない"""
+    exe = os.environ["WINTABDOCK_TRAY_EXE"]
+    flags = Path(exe).parent
+    dock.tools.append({"name": "Tray", "exe": exe})
+    procs = [subprocess.Popen([exe], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+             for _ in range(2)]
+    for _ in range(50):
+        yield 300
+        if len(dock.tabs) == 2:
+            break
+    check(len(dock.tabs) == 2, f"架空のアプリ 2 つを自動でタブにした ({len(dock.tabs)})")
+    if len(dock.tabs) != 2:
+        (flags / "quit").write_text("", encoding="utf-8")
+        dock.quit()
+        return
+    a, b = dock.tabs
+    dock.select(b)
+    yield 500
+    pid_a, hwnd_a = a.pid, a.hwnd
+
+    dock.close_tab(a)  # 選んでいないタブ (中クリック・右クリックの「ツールを閉じる」と同じ)
+    check(dock.active is a, "閉じる前に、そのタブを選んで出した")
+    for _ in range(20):
+        yield 300
+        if a not in dock.tabs:
+            break
+    check(a not in dock.tabs and [t.name for t in dock.tabs] == ["Tray"], "自分で隠れた窓のタブを外した")
+    check(dock.active is b, "残ったタブを選んだ")
+    owner = td.user32.GetWindow(hwnd_a, td.GW_OWNER)
+    style = td.user32.GetWindowLongPtrW(hwnd_a, td.GWL_STYLE)
+    check(td.user32.IsWindow(hwnd_a) and not td.user32.IsWindowVisible(hwnd_a), "外した窓は隠れたまま (アプリは動いている)")
+    check(not owner and style & td.WS_CAPTION == td.WS_CAPTION, "外した窓は所有者なし・題名の枠あり (元の作り)")
+
+    (flags / f"show-{pid_a}").write_text("", encoding="utf-8")  # アプリが窓を出し直す (トレイの「表示」の代わり)
+    for _ in range(30):
+        yield 300
+        if any(t.hwnd == hwnd_a for t in dock.tabs):
+            break
+    back = next((t for t in dock.tabs if t.hwnd == hwnd_a), None)
+    check(back is not None and td.user32.GetWindow(hwnd_a, td.GW_OWNER) == dock.hwnd, "出し直した窓をまたタブにした")
+
+    dock.select(b)  # ドックが隠す (選んでいないタブ)
+    yield 3000
+    check(len(dock.tabs) == 2, f"タブを切り替えて隠したものは外さない ({len(dock.tabs)})")
+    dock.root.iconify()  # ドックが隠す (最小化)
+    yield 3000
+    check(len(dock.tabs) == 2, f"ドックを最小化して隠したものは外さない ({len(dock.tabs)})")
+    dock.root.deiconify()
+    yield 1000
+
+    check(dock.active is not back, "(前提) 出し直したタブは今は選んでいない")
+    (flags / f"show-{pid_a}").write_text("", encoding="utf-8")  # 選んでいないタブのツールが自分で窓を出す
+    for _ in range(15):
+        yield 300
+        if dock.active is back:
+            break
+    yield 1000  # 隠し直されないか、少し見る
+    check(dock.active is back and td.user32.IsWindowVisible(hwnd_a), "選んでいないタブのツールが窓を出したら、そのタブを選んだ")
+
+    (flags / "quit").write_text("", encoding="utf-8")
+    for _ in range(20):
+        yield 300
+        if all(p.poll() is not None for p in procs):
+            break
+    dock.quit()
+    failed = [w for ok, w in results if not ok]
+    print(f"\n{len(results) - len(failed)}/{len(results)} PASS", flush=True)
 
 
 def adopt_quit_steps(dock: td.Dock, tools: list[dict]):

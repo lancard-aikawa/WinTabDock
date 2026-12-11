@@ -53,6 +53,7 @@ kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 GWL_STYLE, GWL_EXSTYLE, GWLP_HWNDPARENT = -16, -20, -8  # トップレベルの窓では HWNDPARENT が所有者
 WS_CAPTION, WS_THICKFRAME = 0x00C00000, 0x00040000
 WS_MINIMIZEBOX, WS_MAXIMIZEBOX, WS_SYSMENU = 0x00020000, 0x00010000, 0x00080000
+WS_VISIBLE = 0x10000000
 WS_EX_TOOLWINDOW, WS_EX_APPWINDOW = 0x00000080, 0x00040000
 SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOW, SW_MAXIMIZE, SW_RESTORE = 0, 4, 5, 3, 9
 SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOACTIVATE, SWP_FRAMECHANGED = 0x1, 0x2, 0x4, 0x10, 0x20
@@ -282,15 +283,19 @@ def other_docks() -> list[int]:
 
 
 def restore_window(hwnd: int, style: int, exstyle: int, rect: tuple[int, int, int, int], owner: int = 0,
-                   maximized: bool = False) -> None:
+                   maximized: bool = False, show: bool = True) -> None:
+    """取り込む前の所有者・作り・位置に戻す。show=False なら隠したまま (自分で通知領域に隠れたツール。出すのはツール)"""
     if not user32.IsWindow(hwnd):
         return
     user32.ShowWindow(hwnd, SW_HIDE)  # 拡張スタイルの変更をタスクバーに反映させるため、一度隠す
     user32.SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner)
-    user32.SetWindowLongPtrW(hwnd, GWL_STYLE, style)
+    # 控えた作りは見えていたときのもので WS_VISIBLE を含む。隠したまま戻すときは外す (付けると「見えている」ことになる)
+    user32.SetWindowLongPtrW(hwnd, GWL_STYLE, style if show else style & ~WS_VISIBLE)
     user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exstyle)
     x, y, w, h = rect
     user32.SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+    if not show:
+        return
     user32.ShowWindow(hwnd, SW_MAXIMIZE if maximized else SW_SHOW)
     # 属性を元に戻して見せても、タスクバーがボタンを付け直さないことがある (自動で取り込んだ PortWho で、
     # ドックを閉じたあとタスクバーに出なかった)。所有者なし・WS_EX_TOOLWINDOW なしの窓だけ、明示的に足す
@@ -377,6 +382,7 @@ class Tab:
     button_hwnd: int = 0  # タブのボタンの窓。遠隔から押してよい所か見分けるため (別のスレッドから Tk に触らない)
     thumb: tuple[int, int, bytes] | None = None  # スマホの「一覧」に出す絵 (幅, 高さ, BGRX)。最後に表に出ていた時のもの
     vscode: bool = False  # Claude の欄から取り込んだ VS Code の窓。ドックを閉じるときも閉じずに元の窓に戻す
+    adopted_at: float = 0.0  # 取り込んだ時刻 (time.monotonic)。直後に自分で出てくる窓を「出してほしい」と取らないため
 
 
 class RemoteSource:
@@ -668,6 +674,7 @@ class Dock:
         self.root.bind("<Map>", lambda e: self.on_restore() if e.widget is self.root else None)
         self._layout_pending = False
         self._last_fix: tuple | None = None  # keep_tabs_in_place が最後に直したずれ
+        self._hidden_since: tuple[int, float] | None = None  # 選んでいるタブの窓が自分で隠れた (hwnd, 時刻)
         # Claude の欄は、Claude Code の拡張を使っている人 (~/.claude/ide がある) にだけ最初から出す
         if self.prefs.get("claude_panel", claude_code_present()):
             self.set_claude_panel(True, save=False)
@@ -710,7 +717,18 @@ class Dock:
             self.root.after(400, lambda h=hwnd: self.on_window_shown(h))
         self.root.after(150, self._drain_shown)
 
+    SHOW_REQUEST_AFTER_S = 3.0  # 取り込んでからこれだけ経った窓が自分で出てきたら、そのタブを選ぶ
+
     def on_window_shown(self, hwnd: int) -> None:
+        tab = next((t for t in self.tabs if t.hwnd == hwnd), None)
+        if (tab and tab is not self.active and not tab.vscode and not self._closing and not self.launch_panel
+                and self.root.state() != "iconic" and time.monotonic() - tab.adopted_at >= self.SHOW_REQUEST_AFTER_S):
+            # 選んでいないタブのツールが自分で窓を出した (通知領域の「表示」・もう一度起動した、など)。
+            # 隠し直すと、出すつもりの操作が効かない (NodeBoard で、2026-12-11)。ドックが出すのは選ぶタブだけなので、
+            # ここに来るのはツール自身が出したもの。VS Code は起動直後に自分で窓を出し直すので外す (keep_tabs_in_place)
+            self.remote_log(f"「{tab.name}」が自分で窓を出したので、そのタブを選んだ")
+            self.select(tab)
+            return
         if self.auto_adopt:
             self.maybe_adopt(hwnd)
         if self._remote_geometry:
@@ -863,7 +881,8 @@ class Dock:
         exstyle = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
         pid = window_pid(hwnd)
         tab = Tab(name, hwnd, style, exstyle, rect_of(hwnd), exe=os.path.normcase(process_path(pid)),
-                  owner=user32.GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT), pid=pid, maximized=maximized)
+                  owner=user32.GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT), pid=pid, maximized=maximized,
+                  adopted_at=time.monotonic())
         self.tabs.append(tab)
         save_state(self.tabs)  # 変える前に控える
         user32.ShowWindow(hwnd, SW_HIDE)
@@ -910,7 +929,20 @@ class Dock:
         self.switch_button.configure(text=f"▾ {self.active.name}" if self.active else "▾ タブなし")
         self.show_panel_buttons()
 
+    SELF_HIDE_S = 1.5  # 選んでいるタブの窓がこれだけ続けて隠れていたら、通知領域に隠れたとみなしてタブを外す
+
+    def let_go(self, tab: Tab) -> None:
+        """ツールが自分で窓を隠した (通知領域に残った)。窓は隠したまま元の窓の作りに戻して、タブを外す。
+        外した窓は ignored に入れない: ツールがまた窓を出したら、自動取り込みで同じようにタブに戻る"""
+        self.remote_log(f"「{tab.name}」が自分で窓を隠したので、タブを外した (また出たら取り込む)")
+        restore_window(tab.hwnd, tab.style, tab.exstyle, tab.rect, tab.owner, tab.maximized, show=False)
+        self.forget(tab)
+
     def close_tab(self, tab: Tab) -> None:
+        # 選んでいないタブの窓は隠れている。閉じる前に確かめるツール (保存の確認・NodeBoard の「止めるか残すか」) の
+        # 問いが見えないまま待ち続けるので、先にそのタブを選んで出す
+        if tab is not self.active and user32.IsWindow(tab.hwnd):
+            self.select(tab)
         user32.PostMessageW(tab.hwnd, WM_CLOSE, 0, 0)  # 閉じたら poll が気づいてタブを消す
 
     # ── 表示 ──
@@ -1039,6 +1071,16 @@ class Dock:
                 self.remote_log(f"選んでいない「{t.name}」の窓が見えていたので隠した ({rect_of(t.hwnd)})")
                 user32.ShowWindow(t.hwnd, SW_HIDE)
         t = self.active
+        if t and not t.vscode and user32.IsWindow(t.hwnd) and not user32.IsWindowVisible(t.hwnd):
+            # 選んでいるタブの窓が、ドックが隠していないのに消えた。通知領域に隠れるアプリ (NodeBoard の「残す」など) で、
+            # タブが中の空いたまま残った (2026-12-10)。一瞬だけ隠して出し直すアプリもあるので、続けて隠れているときだけ
+            if self._hidden_since is None or self._hidden_since[0] != t.hwnd:
+                self._hidden_since = (t.hwnd, time.monotonic())
+            elif time.monotonic() - self._hidden_since[1] >= self.SELF_HIDE_S:
+                self._hidden_since = None
+                self.let_go(t)
+            return
+        self._hidden_since = None
         if t and user32.IsWindowVisible(t.hwnd) and not user32.IsZoomed(t.hwnd):
             want = self.body_rect()
             have = rect_of(t.hwnd)
