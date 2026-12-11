@@ -33,6 +33,19 @@ uv run demo/shoot_claude.py     # README の Claude の欄の画面。ホーム�
   タスクバーのボタンも出ない。念のため `WS_EX_TOOLWINDOW` も付ける
 - 所有者を付け替えた直後や隠していた窓を出した直後は、重なり順がまだ組み直されていない。ドックを一度 `HWND_TOP` に動かす
 - 選んでいないタブの窓は隠す。ドックの移動・大きさ変更に合わせて、選んでいる窓を動かす (重なり順には触らない)
+- 別のプロセスの窓の所有者をドックにすると、そのスレッドとドックのスレッドの**入力の状態がつながる** (AttachThreadInput と同じ)。
+  取り込んだ窓とドックで、マウスカーソルの形・`ShowCursor` の表示数・フォーカスを 1 つに共有する。表示数は、下げたスレッドが
+  つながっている間だけ全体に効き、外す・そのプロセスが終わると戻る (`experiments/cursor_share_probe.py`)。
+  Windows Terminal は「入力中にポインターを非表示」(`SPI_GETMOUSEVANISH`) で、打鍵すると `ShowCursor(FALSE)` を呼び、
+  マウスが自分の上で動くか自分がアクティブになるまで戻さない (`IslandWindow.cpp`)。打ってから VS Code のタブに切り替えると、
+  VS Code の上でもカーソルが消え、ドックを終えるまで戻らなかった (2026-12-11、別の PC で何度か)。タブを切り替えるたびに
+  `Dock.balance_cursor` が表示数を 0 に戻す (ドックのスレッドから上げ、相手が自分で戻したら下げ返す)。
+  `uv run check_cursor.py` で確かめる (別のデスクトップで流す。7 項目)。Terminal の代わりに表示数を下げる窓を使う。
+  本物の Terminal は `keybd_event` の打鍵を受け取らず (`exit` で窓が閉じなかった)、試せていない。
+  Terminal の窓はすべて 1 つのスレッドで動くので、Terminal の窓を 1 つ取り込むと、人のほかの Terminal の窓もつながる。
+  ただし Terminal は自分がアクティブでなくなったとき (`WM_ACTIVATE`) にも戻すので、タブを押して切り替える流れで本当に
+  消えたままになるかは確かめていない。消えたときは `python experiments/cursor_state.py` で、ドックの組の表示数
+  (負なら `ShowCursor`) とカーソルの形 (NULL なら `SetCursor(NULL)`) を読む
 - 取り込んだ窓はタイトルバーを外して隠すので、窓を探しても見つからない。二重起動を避けるため、タブに exe を覚えておく
 - 元に戻すときは、属性を戻して見せたあと `ITaskbarList::AddTab` でタスクバーのボタンを明示的に足す。属性が元どおりでも
   タスクバーがボタンを付け直さないことがあった (自動で取り込んだ PortWho が、ドックを閉じたあとタスクバーに出なかった)
@@ -137,6 +150,7 @@ uv run wintabdock.py --selftest LPortMan PortWho   # 取り込み・二重起動
 uv run check_rescue.py LPortMan                  # 取り込んだまま落として、--rescue で戻るか
 uv run check_state_files.py                      # 動いているドックの控えに触らないか (窓には触れない)
 uv run check_endsession.py                       # Windows の終了の知らせで窓を元に戻すか・古い控えで窓に触らないか (別のデスクトップで流す)
+uv run check_cursor.py                           # Terminal で打ってから別のタブに切り替えても、カーソルが消えたままにならないか (別のデスクトップで流す。7 項目)
 uv run check_session.py PortWho RepoTether       # 前回のタブ: 起動中なら取り込み、なければ起動して並べ直すか
 uv run check_startup.py PortWho RepoTether       # 起動時に開く: 選び方ごとに開くもの・起動するものが変わるか
 uv run check_claude_panel.py                     # Claude の欄: VS Code の窓の自動取り込み (VS Code に似せた窓で。人の VS Code には触らない。人の画面に出ない別のデスクトップで流す。13 項目)

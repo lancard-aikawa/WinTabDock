@@ -91,6 +91,7 @@ user32.SendMessageW.restype = LONG_PTR
 user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.GetAsyncKeyState.restype = ctypes.c_short
 user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.ShowCursor.argtypes = [wintypes.BOOL]
 VK_LBUTTON = 0x01
 user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
 user32.GetForegroundWindow.restype = wintypes.HWND
@@ -560,6 +561,7 @@ class Dock:
         self.prefs = self.load_prefs()
         self.ignored: set[int] = set()  # 「ドックから外す」で外した窓。すぐ自動で取り込み直さない
         self.attention: set[int] = set()  # Claude の欄が知らせている VS Code の窓 (タブを橙にする)
+        self._cursor_lift = 0  # balance_cursor がドックのスレッドで足したカーソルの表示数
         self.remote_settings = settings.get("remote", {})  # wintabdock.toml の [remote] (host, port)
         self.remote_server: remote.Server | None = None
         self._remote_starting = False  # 待ち受けの準備中 (noVNC の取得など。別のスレッド)
@@ -922,6 +924,7 @@ class Dock:
                     self.remember_thumb(t)  # 隠すと真っ黒にしか写らないので、隠す前に撮っておく
                 user32.ShowWindow(t.hwnd, SW_HIDE)
         self.active = tab
+        self.balance_cursor()
         self.show_switch()
         self.place_active(show=True)
         self.save_session()
@@ -930,6 +933,24 @@ class Dock:
             # 遠隔からつないでいる間は、切り替えたツールに合わせて大きさを合わせ直す (最小の幅のあるツールなら縦に伸ばす)。
             # 合わせ直しは Tk のスレッドの仕事を待つので、別のスレッドから頼む
             threading.Thread(target=view.resize, args=view.requested, daemon=True).start()
+
+    def balance_cursor(self) -> None:
+        """取り込んだ窓どうしで共有しているマウスカーソルの表示数を 0 に戻す (タブを切り替えたとき)。
+        持ち主をドックにすると、そのアプリのスレッドとドックのスレッドの入力の状態がつながり、ShowCursor の表示数が
+        1 つに共有される。Windows Terminal は「入力中にポインターを非表示」で打鍵すると表示数を下げ、マウスが自分の上で
+        動くかアクティブでなくなるまで戻さない。下げたまま残ると、VS Code の上でもカーソルが消え、ドックを終えるまで
+        戻らない (2026-12-11、別の PC で何度か。共有は experiments/cursor_share_probe.py で再現。本物の Terminal が
+        下げたまま残す流れは確かめていない)。
+        表示数はドックのスレッドからも動かせるので、負なら上げて 0 にする。上げた分は覚えておき、相手が自分で戻して
+        正になったら下げ返す (上げたままだと、Terminal の打鍵中の非表示が効かなくなる)"""
+        count = user32.ShowCursor(True) - 1  # 今の表示数 (上げて下げる)
+        user32.ShowCursor(False)
+        while count < 0:
+            count = user32.ShowCursor(True)
+            self._cursor_lift += 1
+        while count > 0 and self._cursor_lift > 0:
+            count = user32.ShowCursor(False)
+            self._cursor_lift -= 1
 
     def style_tab(self, t: Tab, on: bool | None = None) -> None:
         """タブのボタンの色。選んでいるもの > 知らせ中 (橙) > ほか"""
